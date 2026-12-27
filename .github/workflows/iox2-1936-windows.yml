@@ -1,0 +1,175 @@
+# Copyright (c) 2026 Contributors to the Eclipse Foundation
+#
+# See the NOTICE file(s) distributed with this work for additional
+# information regarding copyright ownership.
+#
+# This program and the accompanying materials are made available under the
+# terms of the Apache Software License 2.0 which is available at
+# https://www.apache.org/licenses/LICENSE-2.0, or the MIT license
+# which is available at https://opensource.org/licenses/MIT.
+#
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+name: Windows native tests for 1936
+
+on:
+  push:
+    branches: [test/iox2-1936-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'xiao-yang25/iceoryx2'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUST_BACKTRACE: "1"
+      RUST_TEST_THREADS: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Check native MSVC environment and prepare test paths
+        id: prepare
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git rev-parse HEAD
+          rustc -vV
+          cargo --version
+          if (-not ((rustc -vV) -match '^host: x86_64-pc-windows-msvc$')) { throw 'Expected native Windows x64 MSVC' }
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          Write-Host "Administrator = $($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
+          foreach ($name in 'services', 'tests', 'shm') {
+            New-Item -ItemType Directory -Force -Path "C:\Temp\iceoryx2\$name" | Out-Null
+          }
+
+      - name: Windows PAL locks and permissions
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p iceoryx2-pal-posix --features std --lib 2>&1 | tee pal.log
+          grep -F 'shared_probes_coexist_and_release_their_locks ... ok' pal.log
+          grep -F 'invalid_descriptor_is_distinct_from_a_valid_empty_mode ... ok' pal.log
+
+      - name: File handles and access denial
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p iceoryx2-bb-posix --features std --test iceoryx2-bb-posix-tests file_tests:: 2>&1 | tee files.log
+          grep -F 'reopened_file_permissions_can_be_changed_after_path_removal' files.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' files.log
+
+      - name: Repeated dead observations and startup guard
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p iceoryx2-bb-posix --features std --lib process_state::tests 2>&1 | tee guard.log
+          grep -F 'stale_dead_observations_do_not_authorize_cleanup ... ok' guard.log
+          grep -F 'cleaner_rechecks_a_starting_context_even_after_a_dead_observation ... ok' guard.log
+
+      - name: Process state transitions and genuine cleanup
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p iceoryx2-bb-posix --features std --test iceoryx2-bb-posix-tests process_state_tests:: 2>&1 | tee state.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' state.log
+
+      - name: Shared memory create and reopen
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p iceoryx2-bb-posix --features std --test iceoryx2-bb-posix-tests shared_memory_tests:: 2>&1 | tee shm.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' shm.log
+
+      - name: Live node discovery and event delivery across five service types
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p iceoryx2-conformance-tests --features std --test iceoryx2-conformance-tests-tests removing_stale_resources_of_live_node 2>&1 | tee nodes.log
+          grep -F 'test result: ok. 5 passed' nodes.log
+
+      - name: Concurrent node creation and listing
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p iceoryx2-conformance-tests --features std --test iceoryx2-conformance-tests-tests concurrent_node_creation_and_listing_works 2>&1 | tee listing.log
+          grep -F 'test result: ok. 5 passed' listing.log
+
+      - name: Issue 1880 in release mode with 16 processes and 40 rounds
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p iceoryx2/src/bin
+          cat > iceoryx2/src/bin/iox2_1880_probe.rs <<'RS'
+          // Reproduce the concurrent startup workload from eclipse-iceoryx/iceoryx2#1880.
+          use iceoryx2::prelude::*;
+          use std::process::{self, Command, ExitCode};
+          use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+          fn now() -> u128 {
+              SystemTime::now()
+                  .duration_since(UNIX_EPOCH)
+                  .unwrap()
+                  .as_millis()
+          }
+
+          fn main() -> ExitCode {
+              if let Some(deadline) = std::env::args().nth(1) {
+                  let deadline: u128 = deadline.parse().unwrap();
+                  while now() < deadline {
+                      std::hint::spin_loop();
+                  }
+                  return match NodeBuilder::new().create::<ipc::Service>() {
+                      Ok(node) => {
+                          drop(node);
+                          ExitCode::SUCCESS
+                      }
+                      Err(err) => {
+                          eprintln!("child {} returned {err:?}", process::id());
+                          ExitCode::from(20)
+                      }
+                  };
+              }
+
+              assert!(cfg!(panic = "abort"), "expected the release abort profile");
+              let exe = std::env::current_exe().unwrap();
+              let (mut ok, mut errors, mut killed) = (0, 0, 0);
+              for round in 1..=40 {
+                  let start = (now() + 1500).to_string();
+                  let children: Vec<_> = (0..16)
+                      .map(|_| Command::new(&exe).arg(&start).spawn().unwrap())
+                      .collect();
+                  for mut child in children {
+                      match child.wait().unwrap().code() {
+                          Some(0) => ok += 1,
+                          Some(20) => errors += 1,
+                          code => {
+                              eprintln!("round={round} pid={} unexpected exit={code:?}", child.id());
+                              killed += 1;
+                          }
+                      }
+                  }
+                  std::thread::sleep(Duration::from_millis(50));
+              }
+              println!(
+                  "total={} ok={ok} returned_err={errors} killed={killed}",
+                  ok + errors + killed
+              );
+              if ok == 640 {
+                  ExitCode::SUCCESS
+              } else {
+                  ExitCode::FAILURE
+              }
+          }
+          RS
+          cargo run --locked --release -p iceoryx2 --bin iox2_1880_probe 2>&1 | tee race.log
+          grep -F 'total=640 ok=640 returned_err=0 killed=0' race.log
