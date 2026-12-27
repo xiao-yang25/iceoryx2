@@ -90,6 +90,17 @@ jobs:
           cargo test --locked -p iceoryx2-bb-posix --features std --test iceoryx2-bb-posix-tests shared_memory_tests:: 2>&1 | tee shm.log
           grep -E 'test result: ok\. [1-9][0-9]* passed' shm.log
 
+      # Local services use in-process storage. Their shared test teardown
+      # still enumerates the node directory before any IPC service runs.
+      - name: Prepare the node directory for local-first teardown
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $nodes = 'C:\Temp\iceoryx2\tests\nodes'
+          Write-Host "Node directory existed before setup = $(Test-Path -LiteralPath $nodes -PathType Container)"
+          New-Item -ItemType Directory -Force -Path $nodes -ErrorAction Stop | Out-Null
+          if (-not (Test-Path -LiteralPath $nodes -PathType Container)) { throw 'Missing node directory' }
+
       - name: Live node discovery and event delivery across five service types
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
